@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# wiggle-room: buy free space fast on a nearly full Linux filesystem.
+#
+# Measures a fixed list of throwaway locations (caches, logs, crash dumps, build
+# caches) with a short timeout each, never a full-disk scan, then frees them
+# largest-first until --target GB are free on the filesystem.
+#
+#   wiggle-room                 # dry run: status + what each action would free
+#   wiggle-room --apply         # free tier-1 items largest-first until target reached
+#   wiggle-room --apply --target 10 --mount /
+#   wiggle-room --json          # machine-readable dry run
+#
+# Tier 1 = regenerable caches and logs only. Nothing here is user data.
+# Everything else (Trash, Downloads, docker images, venvs, VMs) is reported as a
+# lead for the reclaim-scan skill, never deleted by this script.
+set -uo pipefail
+
+APPLY=0; TARGET_GB=5; MOUNT=/; JSON=0; PER_ITEM_TIMEOUT=8
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --target) TARGET_GB="$2"; shift ;;
+    --mount) MOUNT="$2"; shift ;;
+    --json) JSON=1 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+SUDO=""; if [ "$(id -u)" -ne 0 ]; then sudo -n true 2>/dev/null && SUDO="sudo -n"; fi
+U=$(id -u)
+have() { command -v "$1" >/dev/null 2>&1; }
+avail_kb() { df -Pk "$MOUNT" | awk 'NR==2{print $4}'; }
+same_fs() { [ -e "$1" ] && [ "$(stat -c %d "$1" 2>/dev/null)" = "$(stat -c %d "$MOUNT")" ]; }
+size_kb() { # sum of du -sk over existing paths on the target fs, with timeout
+  local tot=0 p s
+  for p in "$@"; do
+    same_fs "$p" || continue
+    s=$(timeout "$PER_ITEM_TIMEOUT" $SUDO du -sxk -- "$p" 2>/dev/null | awk '{print $1}')
+    tot=$((tot + ${s:-0}))
+  done
+  echo "$tot"
+}
+gb() { awk -v k="$1" 'BEGIN{printf "%.2f", k/1048576}'; }
+
+# ---------- status ----------
+START_KB=$(avail_kb)
+read -r ISIZE IUSED IFREE IPCT <<<"$(df -Pi "$MOUNT" | awk 'NR==2{print $2,$3,$4,$5}')"
+DEV=$(df -P "$MOUNT" | awk 'NR==2{print $1}')
+FSTYPE=$(df -PT "$MOUNT" | awk 'NR==2{print $2}')
+RESERVED_KB=0
+if [ "$FSTYPE" = ext4 ] || [ "$FSTYPE" = ext3 ]; then
+  RB=$($SUDO tune2fs -l "$DEV" 2>/dev/null | awk -F: '/^Reserved block count/{gsub(/ /,"",$2);print $2}')
+  BS=$($SUDO tune2fs -l "$DEV" 2>/dev/null | awk -F: '/^Block size/{gsub(/ /,"",$2);print $2}')
+  [ -n "${RB:-}" ] && [ -n "${BS:-}" ] && RESERVED_KB=$((RB * BS / 1024))
+fi
+DELETED_OPEN_KB=$(timeout 15 $SUDO lsof -nP +aL1 "$MOUNT" 2>/dev/null | awk 'NR>1 && $7 ~ /^[0-9]+$/ {s+=$7} END{printf "%d", s/1024}')
+
+# ---------- tier-1 candidates: name | paths | command ----------
+# Each command must be safe to run blind: caches, logs, dumps, build caches.
+declare -a NAMES PATHS CMDS
+add() { NAMES+=("$1"); PATHS+=("$2"); CMDS+=("$3"); }
+H=$HOME
+have apt-get    && add "apt package cache"        "/var/cache/apt/archives"              "$SUDO apt-get clean"
+have journalctl && add "systemd journal >200M"    "/var/log/journal"                     "$SUDO journalctl --vacuum-size=200M"
+add "rotated logs (*.gz, *.1..9)"                 "/var/log"                             "$SUDO find /var/log -xdev -type f \\( -name '*.gz' -o -regex '.*\\.[0-9]+' \\) -delete"
+add "crash dumps"                                 "/var/crash /var/lib/systemd/coredump" "$SUDO find /var/crash /var/lib/systemd/coredump -xdev -type f -delete"
+add "thumbnail cache"                             "$H/.cache/thumbnails"                 "rm -rf -- $H/.cache/thumbnails/*"
+add "KDE crash reports (drkonqi)"                 "$H/.cache/drkonqi"                    "rm -rf -- $H/.cache/drkonqi/*"
+have npm  && add "npm cache"                      "$H/.npm/_cacache"                     "npm cache clean --force"
+have uv   && add "uv cache"                       "$H/.cache/uv"                         "uv cache clean"
+have pip  && add "pip cache"                      "$H/.cache/pip"                        "rm -rf -- $H/.cache/pip"
+have pnpm && add "pnpm store (unreferenced)"      "$H/.local/share/pnpm/store"           "pnpm store prune"
+have yarn && add "yarn cache"                     "$H/.cache/yarn"                       "yarn cache clean"
+add "go build cache"                              "$H/.cache/go-build"                   "rm -rf -- $H/.cache/go-build"
+add "playwright browsers"                         "$H/.cache/ms-playwright"              "rm -rf -- $H/.cache/ms-playwright"
+add "electron/node-gyp caches"                    "$H/.cache/electron $H/.cache/node-gyp" "rm -rf -- $H/.cache/electron $H/.cache/node-gyp"
+add "gradle caches"                               "$H/.gradle/caches"                    "rm -rf -- $H/.gradle/caches"
+add "cargo registry cache"                        "$H/.cargo/registry/cache"             "rm -rf -- $H/.cargo/registry/cache"
+add "Claude Code scratch (sessions idle >60 min)" "/var/tmp/claude-$U /tmp/claude-$U"    "for d in /var/tmp/claude-$U /tmp/claude-$U; do [ -d \$d ] && find \$d -mindepth 2 -maxdepth 2 -type d -mmin +60 -exec rm -rf -- {} +; done"
+have docker && add "docker build cache"           "/var/lib/docker/buildkit"             "docker builder prune -af"
+have snap && add "disabled snap revisions"        "/var/lib/snapd/snaps"                 "snap list --all | awk '/disabled/{print \$1, \$3}' | while read n r; do $SUDO snap remove \"\$n\" --revision=\"\$r\"; done"
+
+N=${#NAMES[@]}
+declare -a SIZES
+snap_disabled_kb() { # only disabled revisions, not every installed snap
+  snap list --all 2>/dev/null | awk '/disabled/{print "/var/lib/snapd/snaps/"$1"_"$3".snap"}' |
+    xargs -r stat -c %s 2>/dev/null | awk '{s+=$1} END{printf "%d", s/1024}'
+}
+for ((i=0;i<N;i++)); do
+  if [ "${NAMES[i]}" = "disabled snap revisions" ]; then SIZES[i]=$(snap_disabled_kb); continue; fi
+  # shellcheck disable=SC2086
+  SIZES[i]=$(size_kb ${PATHS[i]})
+done
+ORDER=$(for ((i=0;i<N;i++)); do echo "${SIZES[i]} $i"; done | sort -rn | awk '$1>0{print $2}')
+
+# ---------- leads (reported, never touched) ----------
+LEADS=$(for p in "$H/.local/share/Trash" "$H/Downloads" "$H/.cache/huggingface" "$H/.ollama/models" \
+                 /var/lib/docker /var/lib/libvirt/images "$H/.local/share/flatpak" /var/lib/flatpak \
+                 "$H/.config/Claude" "$H/.local/share/containers"; do
+  s=$(PER_ITEM_TIMEOUT=30 size_kb "$p"); [ "${s:-0}" -gt 1048576 ] && printf '%s\t%s\n' "$(gb "$s")" "$p"
+done | sort -rn)
+
+if [ "$JSON" = 1 ]; then
+  printf '{"mount":"%s","device":"%s","fstype":"%s","avail_gb":%s,"inodes_used_pct":"%s",' "$MOUNT" "$DEV" "$FSTYPE" "$(gb "$START_KB")" "$IPCT"
+  printf '"reserved_gb":%s,"deleted_open_gb":%s,"tier1":[' "$(gb "$RESERVED_KB")" "$(gb "$DELETED_OPEN_KB")"
+  sep=""; for i in $ORDER; do printf '%s{"name":"%s","gb":%s,"cmd":%s}' "$sep" "${NAMES[i]}" "$(gb "${SIZES[i]}")" "$(printf '%s' "${CMDS[i]}" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')"; sep=","; done
+  printf '],"leads":['; sep=""
+  while IFS=$'\t' read -r g p; do [ -n "$g" ] && printf '%s{"gb":%s,"path":"%s"}' "$sep" "$g" "$p" && sep=","; done <<<"$LEADS"
+  printf ']}\n'; exit 0
+fi
+
+echo "== $MOUNT ($DEV, $FSTYPE): $(gb "$START_KB") GB free, inodes ${IPCT} used"
+[ "$RESERVED_KB" -gt 0 ] && echo "   root-reserved blocks: $(gb "$RESERVED_KB") GB (see skill: tune2fs -m 1 is instant and reversible)"
+[ "${DELETED_OPEN_KB:-0}" -gt 102400 ] && echo "   deleted-but-open files hold $(gb "$DELETED_OPEN_KB") GB: sudo lsof -nP +aL1 $MOUNT  (restart or truncate the holder)"
+echo "== tier 1 (safe, regenerable), largest first"
+for i in $ORDER; do printf '  %7s GB  %s\n' "$(gb "${SIZES[i]}")" "${NAMES[i]}"; done
+[ -n "$LEADS" ] && { echo "== leads (not touched; decide in reclaim-scan)"; printf '%s\n' "$LEADS" | awk -F'\t' '{printf "  %7s GB  %s\n",$1,$2}'; }
+
+[ "$APPLY" = 1 ] || { echo "(dry run; --apply to free tier 1 until ${TARGET_GB} GB free)"; exit 0; }
+
+TARGET_KB=$(awk -v g="$TARGET_GB" 'BEGIN{printf "%d", g*1048576}')
+echo "== applying until $TARGET_GB GB free"
+for i in $ORDER; do
+  NOW=$(avail_kb)
+  [ "$NOW" -ge "$TARGET_KB" ] && { echo "target reached"; break; }
+  printf '  -> %s ... ' "${NAMES[i]}"
+  if timeout 600 bash -c "${CMDS[i]}" >/dev/null 2>&1; then echo "ok"; else echo "failed (rc=$?)"; fi
+done
+END_KB=$(avail_kb)
+echo "== $MOUNT: $(gb "$START_KB") -> $(gb "$END_KB") GB free (+$(gb $((END_KB - START_KB))) GB)"

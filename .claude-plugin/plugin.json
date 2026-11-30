@@ -1,0 +1,9 @@
+{
+  "name": "linux-disk-space",
+  "version": "1.0.0",
+  "description": "Disk-space rescue and reclaim for Linux. `needspace` is a disk-full SOS: frees regenerable caches in seconds, before the system locks up, then hands to Claude in emergency mode. Plus a read-only scanner and skills for caches, Docker, duplicate/idle Python envs and node_modules, stale git clones, big files and snap/flatpak/kernels.",
+  "author": { "name": "Daniel Rosehill", "url": "https://github.com/danielrosehill" },
+  "repository": "https://github.com/danielrosehill/Claude-Linux-Disk-Space-Plugin",
+  "license": "MIT",
+  "keywords": ["disk", "storage", "cleanup", "linux", "docker", "venv", "node_modules", "cache", "emergency"]
+}

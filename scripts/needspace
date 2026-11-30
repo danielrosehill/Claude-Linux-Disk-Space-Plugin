@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# needspace: disk-full SOS. Starts Claude Code in emergency mode on the
+# linux-disk-space:wiggle-room skill so it begins freeing space at once.
+#
+#   needspace              # rescue the filesystem holding /
+#   needspace /home        # rescue another mount
+#   needspace -- --model sonnet   # anything after -- goes to `claude`
+#
+# If the filesystem is below NEEDSPACE_FLOOR_GB (default 2) free, it first runs
+# `wiggle-room --apply` to that floor WITHOUT waiting for Claude: Claude Code
+# itself needs disk to start, write its session and run tools.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+MOUNT=/
+[ $# -gt 0 ] && [ "$1" != "--" ] && { MOUNT="$1"; shift; }
+[ "${1:-}" = "--" ] && shift
+FLOOR_GB="${NEEDSPACE_FLOOR_GB:-2}"
+
+avail_gb() { df -Pk "$MOUNT" | awk 'NR==2{printf "%.2f", $4/1048576}'; }
+echo "needspace: $MOUNT has $(avail_gb) GB free"
+
+if awk -v a="$(avail_gb)" -v f="$FLOOR_GB" 'BEGIN{exit !(a<f)}'; then
+  echo "needspace: below ${FLOOR_GB} GB, freeing caches to the floor before starting Claude"
+  "$HERE/wiggle-room" --apply --target "$FLOOR_GB" --mount "$MOUNT"
+fi
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo "needspace: claude not on PATH; run: $HERE/wiggle-room --apply --target 10 --mount $MOUNT" >&2
+  exit 1
+fi
+
+SKILL="$(readlink -f "$HERE/../skills/wiggle-room/SKILL.md")"
+PROMPT="DISK-FULL EMERGENCY. Follow the linux-disk-space wiggle-room skill now: read $SKILL (scripts are in $HERE). Filesystem $MOUNT has $(avail_gb) GB free. Start immediately: run tier 1 now, then the reserve and deleted-file checks, then report leads. Do not ask before tier-1 actions."
+exec claude ${NEEDSPACE_CLAUDE_ARGS:-} "$@" "$PROMPT"

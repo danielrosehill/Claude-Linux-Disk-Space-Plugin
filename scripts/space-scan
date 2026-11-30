@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""space-scan: find reclaimable disk space on a Linux machine. Reads only; deletes nothing.
+
+Sections (pick with --only a,b):
+  caches     tool/app caches under ~/.cache, ~/.npm, ~/.gradle, HF, ollama, ...
+  docker     `docker system df` plus image list (if docker is present)
+  pyenvs     Python virtualenvs/conda envs: size, last used, duplicates (same package set)
+  nodemods   node_modules dirs: size, project last touched
+  repos      git clones: last commit, last file change, dirty/unpushed, size
+  bigfiles   files over --big MB in $HOME (outside the sections above)
+  system     snap revisions, flatpak unused, old kernels, journal, libvirt images
+
+Usage:
+  space-scan [--roots ~/repos,~/projects] [--only pyenvs,repos] [--big 500]
+             [--stale-days 90] [--json out.json]
+Prints a table; --json also writes every item with size_bytes, last_used, suggest, remove_cmd.
+"""
+import argparse, hashlib, json, os, shlex, shutil, subprocess, sys, time
+from pathlib import Path
+
+HOME = Path.home()
+NOW = time.time()
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".tox", ".mypy_cache", "site-packages"}
+
+
+def run(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def du(path, timeout=120):
+    out = run(["du", "-sxb", "--", str(path)], timeout)
+    try:
+        return int(out.split()[0])
+    except Exception:
+        return 0
+
+
+def newest_mtime(root, limit=20000):
+    """Newest mtime of files under root, skipping env/build dirs. Bounded walk."""
+    best, n = 0.0, 0
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in SKIP_DIRS]
+        for f in fns:
+            try:
+                best = max(best, os.lstat(os.path.join(dp, f)).st_mtime)
+            except OSError:
+                pass
+            n += 1
+            if n > limit:
+                return best
+    return best
+
+
+def days(ts):
+    return round((NOW - ts) / 86400) if ts else None
+
+
+def item(section, path, size, **kw):
+    d = {"section": section, "path": str(path), "size_bytes": size, "gb": round(size / 1e9, 2)}
+    d.update(kw)
+    return d
+
+
+def find_dirs(roots, match, maxdepth=6):
+    """Yield dirs under roots for which match(dirpath, dirnames, filenames) is true; don't descend into them."""
+    for r in roots:
+        r = Path(r).expanduser()
+        if not r.is_dir():
+            continue
+        base = len(r.parts)
+        for dp, dns, fns in os.walk(r):
+            if len(Path(dp).parts) - base >= maxdepth:
+                dns[:] = []
+            if match(dp, dns, fns):
+                yield Path(dp)
+                dns[:] = []
+                continue
+            dns[:] = [d for d in dns if d not in {".git", "__pycache__", ".cache"} and not d.startswith(".Trash")]
+
+
+# ---------- sections ----------
+
+CACHE_PATHS = {
+    "uv": "~/.cache/uv", "pip": "~/.cache/pip", "npm": "~/.npm", "pnpm": "~/.local/share/pnpm/store",
+    "yarn": "~/.cache/yarn", "huggingface": "~/.cache/huggingface", "torch": "~/.cache/torch",
+    "ollama": "~/.ollama/models", "go-build": "~/.cache/go-build", "go-mod": "~/go/pkg/mod",
+    "cargo": "~/.cargo/registry", "rustup-toolchains": "~/.rustup/toolchains", "gradle": "~/.gradle/caches",
+    "android-avd": "~/.android/avd", "playwright": "~/.cache/ms-playwright", "puppeteer": "~/.cache/puppeteer",
+    "electron": "~/.cache/electron", "node-gyp": "~/.cache/node-gyp", "thumbnails": "~/.cache/thumbnails",
+    "jetbrains": "~/.cache/JetBrains", "mozilla": "~/.cache/mozilla", "chrome": "~/.cache/google-chrome",
+    "chromium": "~/.cache/chromium", "vscode": "~/.config/Code/CachedData", "trash": "~/.local/share/Trash",
+    "conda-pkgs": "~/miniconda3/pkgs", "anaconda-pkgs": "~/anaconda3/pkgs", "pre-commit": "~/.cache/pre-commit",
+    "whisper": "~/.cache/whisper", "nvm-versions": "~/.nvm/versions/node",
+}
+CACHE_CMDS = {
+    "uv": "uv cache clean", "npm": "npm cache clean --force", "pnpm": "pnpm store prune",
+    "yarn": "yarn cache clean", "trash": "gio trash --empty", "go-build": "go clean -cache",
+    "go-mod": "go clean -modcache", "huggingface": "hf cache delete  # interactive; or see skill caches",
+}
+SAFE_CACHES = {"uv", "pip", "npm", "pnpm", "yarn", "go-build", "gradle", "playwright", "puppeteer",
+               "electron", "node-gyp", "thumbnails", "pre-commit", "conda-pkgs", "anaconda-pkgs"}
+
+
+def scan_caches(a):
+    out = []
+    for name, p in CACHE_PATHS.items():
+        p = Path(p).expanduser()
+        if not p.exists():
+            continue
+        s = du(p)
+        if s < 50e6:
+            continue
+        cmd = CACHE_CMDS.get(name, f"rm -rf -- {shlex.quote(str(p))}")
+        out.append(item("caches", p, s, name=name, last_used_days=days(p.stat().st_mtime),
+                        suggest="remove" if name in SAFE_CACHES else "ask", remove_cmd=cmd))
+    # anything else big directly under ~/.cache
+    known = {str(Path(v).expanduser()) for v in CACHE_PATHS.values()}
+    for c in (HOME / ".cache", HOME / ".local/share", HOME / ".config"):
+        if not c.is_dir():
+            continue
+        for d in c.iterdir():
+            if d.is_dir() and not d.is_symlink() and str(d) not in known and not any(k.startswith(str(d) + "/") for k in known):
+                s = du(d, 30)
+                if s > 500e6:
+                    out.append(item("caches", d, s, name=d.name, suggest="ask",
+                                    remove_cmd=f"rm -rf -- {shlex.quote(str(d))}"))
+    return out
+
+
+def scan_docker(a):
+    if not shutil.which("docker"):
+        return []
+    out = []
+    df = run("docker system df --format '{{json .}}'", 60)
+    for line in df.splitlines():
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        out.append(item("docker", f"docker:{r.get('Type')}", 0, total=r.get("Size"),
+                        reclaimable=r.get("Reclaimable"), count=r.get("TotalCount"), active=r.get("Active"),
+                        suggest="ask",
+                        remove_cmd={"Images": "docker image prune -a", "Build Cache": "docker builder prune -af",
+                                    "Containers": "docker container prune",
+                                    "Local Volumes": "# per volume only: docker volume rm <name>"}.get(r.get("Type"), "")))
+    return out
+
+
+def pkg_fingerprint(env):
+    names = []
+    for sp in env.glob("lib/python*/site-packages"):
+        names += sorted(p.name.lower() for p in sp.glob("*.dist-info"))
+    return hashlib.sha1("\n".join(sorted(names)).encode()).hexdigest()[:12] if names else None, len(names)
+
+
+def scan_pyenvs(a):
+    roots = a.roots + [str(HOME / ".venvs"), str(HOME / ".virtualenvs"), str(HOME / ".local/share/virtualenvs"),
+                       str(HOME / "miniconda3/envs"), str(HOME / "anaconda3/envs"), str(HOME / ".pyenv/versions")]
+    envs = find_dirs(roots, lambda dp, dns, fns: "pyvenv.cfg" in fns or ("conda-meta" in dns and "bin" in dns), 7)
+    out, seen = [], {}
+    for e in envs:
+        s = du(e)
+        fp, n = pkg_fingerprint(e)
+        proj = e.parent
+        has_manifest = any((proj / m).exists() for m in ("pyproject.toml", "requirements.txt", "uv.lock", "setup.py",
+                                                         "Pipfile", "environment.yml")) or any(proj.glob("requirements*.txt"))
+        proj_age = days(newest_mtime(proj)) if e.name in (".venv", "venv", "env") else None
+        env_age = days(max((p.stat().st_atime for p in (e / "bin").glob("python*")), default=e.stat().st_mtime))
+        stale = (proj_age or env_age or 0) >= a.stale_days
+        it = item("pyenvs", e, s, packages=n, fingerprint=fp, project=str(proj), has_manifest=has_manifest,
+                  project_idle_days=proj_age, python_last_used_days=env_age,
+                  suggest="remove" if stale and has_manifest else "ask",
+                  remove_cmd=f"rm -rf -- {shlex.quote(str(e))}")
+        if fp:
+            seen.setdefault(fp, []).append(it)
+        out.append(it)
+    for fp, group in seen.items():
+        if len(group) > 1:
+            for it in group:
+                it["duplicate_of"] = [g["path"] for g in group if g is not it]
+    return out
+
+
+def scan_nodemods(a):
+    out = []
+    for nm in find_dirs(a.roots, lambda dp, dns, fns: os.path.basename(dp) == "node_modules", 8):
+        proj = nm.parent
+        age = days(newest_mtime(proj))
+        has_manifest = (proj / "package.json").exists()
+        out.append(item("nodemods", nm, du(nm), project_idle_days=age, has_manifest=has_manifest,
+                        suggest="remove" if has_manifest and (age or 0) >= a.stale_days else "ask",
+                        remove_cmd=f"rm -rf -- {shlex.quote(str(nm))}"))
+    return out
+
+
+def git(repo, *args):
+    return run(["git", "-C", str(repo), *args], 20).strip()
+
+
+def scan_repos(a):
+    out = []
+    for r in find_dirs(a.roots, lambda dp, dns, fns: ".git" in dns or ".git" in fns, 5):
+        last_commit = git(r, "log", "-1", "--format=%ct") or "0"
+        dirty = bool(git(r, "status", "--porcelain", "--untracked-files=normal"))
+        remote = git(r, "remote", "get-url", "origin")
+        unpushed = git(r, "log", "--branches", "--not", "--remotes", "--oneline")
+        stash = git(r, "stash", "list")
+        commit_age = days(int(last_commit)) if last_commit.isdigit() else None
+        file_age = days(newest_mtime(r))
+        idle = min(x for x in (commit_age, file_age, 10**6) if x is not None)
+        safe = bool(remote) and not dirty and not unpushed and not stash
+        out.append(item("repos", r, du(r), remote=remote, dirty=dirty, unpushed_commits=len(unpushed.splitlines()),
+                        stashes=len(stash.splitlines()), last_commit_days=commit_age, idle_days=idle,
+                        suggest="remove" if safe and idle >= max(a.stale_days, 180) else ("keep" if not safe else "ask"),
+                        remove_cmd=f"rm -rf -- {shlex.quote(str(r))}" if safe else "# local-only work: archive first"))
+    return out
+
+
+def scan_bigfiles(a):
+    excl = ["node_modules", ".venv", "venv", ".cache", ".npm", ".gradle", ".cargo", ".rustup", ".git", ".ollama"]
+    cmd = ["find", str(HOME), "-xdev"]
+    for e in excl:
+        cmd += ["-name", e, "-prune", "-o"]
+    cmd += ["-type", "f", "-size", f"+{a.big}M", "-printf", "%s\t%A@\t%p\n"]
+    out = []
+    for line in run(cmd, 300).splitlines():
+        s, at, p = line.split("\t", 2)
+        ext = Path(p).suffix.lower()
+        kind = ("vm-disk" if ext in {".qcow2", ".vdi", ".vmdk", ".img"} else
+                "installer" if ext in {".iso", ".appimage", ".deb", ".rpm", ".run"} else
+                "archive" if ext in {".zip", ".tar", ".gz", ".xz", ".zst", ".7z", ".rar"} else
+                "model" if ext in {".gguf", ".safetensors", ".bin", ".pt", ".onnx", ".ckpt"} else
+                "media" if ext in {".mp4", ".mkv", ".mov", ".wav", ".flac", ".mp3"} else "other")
+        out.append(item("bigfiles", p, int(s), kind=kind, last_access_days=days(float(at)), suggest="ask",
+                        remove_cmd=f"rm -- {shlex.quote(p)}"))
+    for vm in Path("/var/lib/libvirt/images").glob("*") if os.access("/var/lib/libvirt/images", os.R_OK) else []:
+        st = vm.stat()
+        out.append(item("bigfiles", vm, st.st_blocks * 512, kind="vm-disk", last_access_days=days(st.st_atime),
+                        suggest="ask", remove_cmd=f"sudo rm -- {shlex.quote(str(vm))}"))
+    return sorted(out, key=lambda x: -x["size_bytes"])
+
+
+def scan_system(a):
+    out = []
+    if shutil.which("snap"):
+        dis = [l.split() for l in run("snap list --all", 30).splitlines()[1:] if "disabled" in l]
+        if dis:
+            s = sum((Path(f"/var/lib/snapd/snaps/{d[0]}_{d[2]}.snap").stat().st_size
+                     if Path(f"/var/lib/snapd/snaps/{d[0]}_{d[2]}.snap").exists() else 0) for d in dis)
+            out.append(item("system", "snap: disabled revisions", s, count=len(dis), suggest="remove",
+                            remove_cmd="; ".join(f"sudo snap remove {d[0]} --revision={d[2]}" for d in dis)))
+    if shutil.which("flatpak"):
+        unused = run("flatpak uninstall --unused --assumeyes --noninteractive --dry-run 2>/dev/null || true", 60)
+        out.append(item("system", "flatpak: unused runtimes", 0, detail=unused.strip()[-400:], suggest="ask",
+                        remove_cmd="flatpak uninstall --unused"))
+    kern = run("uname -r").strip()
+    olds = [l.split()[1] for l in run("dpkg -l 'linux-image-[0-9]*' 2>/dev/null").splitlines()
+            if l.startswith("ii") and kern not in l]
+    if olds:
+        out.append(item("system", "old kernels", 0, packages=olds, running=kern, suggest="ask",
+                        remove_cmd="sudo apt-get autoremove --purge"))
+    j = run("journalctl --disk-usage 2>/dev/null")
+    out.append(item("system", "systemd journal", 0, detail=j.strip(), suggest="remove",
+                    remove_cmd="sudo journalctl --vacuum-size=200M"))
+    lsof = run("sudo -n lsof -nP +aL1 / 2>/dev/null", 30).splitlines()[1:]
+    held = sum(int(l.split()[6]) for l in lsof if len(l.split()) > 6 and l.split()[6].isdigit())
+    if held > 100e6:
+        out.append(item("system", "deleted-but-open files", held, suggest="ask",
+                        remove_cmd="# restart the holders: sudo lsof -nP +aL1 /"))
+    return out
+
+
+def suggested_total(items):
+    """Sum of suggest=remove items, not counting one nested inside another (a repo and its .venv)."""
+    paths = sorted((i["path"], i["size_bytes"]) for i in items if i.get("suggest") == "remove")
+    tot, last = 0, None
+    for p, s in paths:
+        if last and p.startswith(last + "/"):
+            continue
+        tot, last = tot + s, p
+    return tot
+
+
+SECTIONS = {"caches": scan_caches, "docker": scan_docker, "pyenvs": scan_pyenvs, "nodemods": scan_nodemods,
+            "repos": scan_repos, "bigfiles": scan_bigfiles, "system": scan_system}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--roots", default=os.environ.get("SPACE_SCAN_ROOTS", "~/repos,~/projects,~/code,~/src,~/dev"))
+    ap.add_argument("--only", default=",".join(SECTIONS))
+    ap.add_argument("--big", type=int, default=500, help="bigfiles threshold, MB")
+    ap.add_argument("--stale-days", type=int, default=90)
+    ap.add_argument("--json")
+    a = ap.parse_args()
+    a.roots = [str(Path(r).expanduser()) for r in a.roots.split(",") if Path(r).expanduser().is_dir()]
+    t0, items = time.time(), []
+    for name in a.only.split(","):
+        ts = time.time()
+        got = SECTIONS[name](a)
+        items += got
+        print(f"[{name}] {len(got)} items, {sum(i['size_bytes'] for i in got)/1e9:.1f} GB, {time.time()-ts:.0f}s",
+              file=sys.stderr)
+    st = shutil.disk_usage("/")
+    report = {"generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "host": os.uname().nodename,
+              "root_free_gb": round(st.free / 1e9, 1), "root_total_gb": round(st.total / 1e9, 1),
+              "roots": a.roots, "stale_days": a.stale_days, "seconds": round(time.time() - t0),
+              "suggested_remove_gb": round(suggested_total(items) / 1e9, 1),
+              "items": items}
+    if a.json:
+        Path(a.json).write_text(json.dumps(report, indent=1))
+    for sec in SECTIONS:
+        rows = sorted((i for i in items if i["section"] == sec), key=lambda x: -x["size_bytes"])
+        if not rows:
+            continue
+        print(f"\n== {sec}")
+        for i in rows[:25]:
+            extra = i.get("name") or i.get("kind") or i.get("total") or ""
+            dup = " DUP" if i.get("duplicate_of") else ""
+            idle = i.get("idle_days", i.get("project_idle_days", i.get("last_access_days", i.get("last_used_days"))))
+            print(f"  {i['gb']:7.2f} GB  {i['suggest']:6}  idle={idle!s:>5}d  {extra}{dup}  {i['path']}")
+        if len(rows) > 25:
+            print(f"  ... {len(rows)-25} more in --json")
+    print(f"\nfree on /: {report['root_free_gb']} GB; suggested removals: {report['suggested_remove_gb']} GB"
+          " (section totals overlap: repos include their envs)")
+
+
+if __name__ == "__main__":
+    main()
